@@ -71,7 +71,7 @@ test('rotation:绑定密钥 402 → 当次请求自动切换到备用账户并�
 test('rotation:后续请求直接走 B,不再打到 A', async () => {
   const r = await chat();
   assert.equal(r.status, 200);
-  const auths = mock.seen.filter(s => s.url === '/alpha/generate').map(s => s.headers['authorization']);
+  const auths = mock.seen.filter(s => s.url === '/v1/generate').map(s => s.headers['authorization']);
   assert.equal(auths.filter(a => a === `Bearer ${KEY_A}`).length, 1, 'A 只在第一次轮转前被打过一次(402 那次)');
   assert.ok(auths.filter(a => a === `Bearer ${KEY_B}`).length >= 2, '后续请求都走 B');
 });

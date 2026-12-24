@@ -35,8 +35,8 @@ const mock = await startMockUpstream({
     const auth = req.headers['authorization'];
     const isA = auth === `Bearer ${KEY_A}`;
     // 账号用量四连:让 refresh 能把运行时标记收敛掉
-    if (req.url.startsWith('/alpha/billing/credits') || req.url.startsWith('/alpha/whoami')
-      || req.url.startsWith('/alpha/billing/subscriptions') || req.url.startsWith('/alpha/usage/summary')) {
+    if (req.url.startsWith('/v1/billing/credits') || req.url.startsWith('/v1/whoami')
+      || req.url.startsWith('/v1/billing/subscriptions') || req.url.startsWith('/v1/usage/summary')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         // 只有 A 会没额度:B 永远健康,否则延迟刷新会把两个账户一起封掉
@@ -101,7 +101,7 @@ after(async () => {
 const chat = () => proxy.post('/v1/chat/completions',
   { model: 'm', messages: [{ role: 'user', content: 'hi' }] },
   { Authorization: `Bearer ${token}` });
-const genAuths = () => mock.seen.filter(s => s.url === '/alpha/generate').map(s => s.headers['authorization']);
+const genAuths = () => mock.seen.filter(s => s.url === '/v1/generate').map(s => s.headers['authorization']);
 const hitsA = () => genAuths().filter(a => a === `Bearer ${KEY_A}`).length;
 const rowA = async () => (await (await proxy.get('/admin/api/account-usage')).json()).rows.find(r => r.name === '账户A');
 const statusOf = (name) => {

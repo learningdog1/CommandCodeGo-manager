@@ -25,7 +25,7 @@ async function managed(opts = {}) {
 const setStatus = (s, id, status) => fetch(s.proxy.base + `/admin/api/upstream-keys/${id}`, {
   method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status }),
 });
-const auths = s => s.mock.seen.filter(r => r.url === '/alpha/generate').map(r => r.headers.authorization);
+const auths = s => s.mock.seen.filter(r => r.url === '/v1/generate').map(r => r.headers.authorization);
 
 test('pin: all three API routes and credential modes use B; unpin restores binding A', async () => {
   const s = await managed();
@@ -81,7 +81,7 @@ for (const [index, [path, body]] of endpoints.entries()) {
   for (const stream of [false, true]) {
     test(`rotation: ${path}, stream=${stream}, A credit exhausted → B window exhausted → C succeeds`, async () => {
       const s = await managed({ onRequest(req, res) {
-        if (req.url !== '/alpha/generate') return;
+        if (req.url !== '/v1/generate') return;
         const key = req.headers.authorization;
         if (key === `Bearer ${keys[2]}`) return;
         res.writeHead(key === `Bearer ${keys[0]}` ? 402 : 429, { 'Content-Type': 'application/json' });
@@ -107,7 +107,7 @@ for (const [index, [path, body]] of endpoints.entries()) {
 
 test('rotation: all windows exhausted are tried once; subsequent requests do not hit upstream', async () => {
   const s = await managed({ onRequest(req, res) {
-    if (req.url !== '/alpha/generate') return;
+    if (req.url !== '/v1/generate') return;
     res.writeHead(429, { 'Content-Type': 'application/json' });
     res.end('{"error":{"code":"USAGE_EXCEEDED"}}');
     return false;

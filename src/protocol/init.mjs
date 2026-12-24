@@ -2,7 +2,8 @@
 import crypto from 'crypto';
 import { CFG } from '../config.mjs';
 import { log } from '../log.mjs';
-import { CC_VERSION } from './upstream.mjs';
+import { CC_VERSION, cliApiHeaders, cliFingerprintHeaders } from './upstream.mjs';
+import { ROUTES } from './routes.mjs';
 import { getOrCreateKeyState } from './keystate.mjs';
 
 // ── 初始化预请求（fingerprint + lifecycle，首次 + 每 8h+2h 抖动；未全成功 1~5min 后重试） ────
@@ -17,21 +18,16 @@ async function ensureInitialized(apiKey, signal) {
   if (now < state.nextInitAt) return;
 
   try {
-    // 并行发两个预请求
-    const headers = {
-      'Content-Type': 'application/json',
-      'x-cli-environment': 'production',
-      'Authorization': `Bearer ${apiKey}`,
-      'x-command-code-version': CC_VERSION,
-      ...(CFG.zdr ? { 'x-cmd-zdr': '1' } : {}),
-    };
+    // 并行发两个预请求。两套身份头不同:指纹上报走 CLI 的裸 transport(recordCliFingerprint),
+    // lifecycle 走通用 API 客户端(多一个 x-cli-surface)—— 与 generate 的 cliAuthHeaders 也不同。
+    const cmdZdr = !!CFG.zdr;
     const fingerprint = state.fingerprint || {};
 
     // 两个 fetch 的失败都被各自 catch 消化(只记 state 不外抛),所以用返回值收集本次
     // 尝试的真实成败 —— 中断(AbortError)也算未完成,一并交给短间隔重试。
     const results = await Promise.all([
-      fetch(`${CFG.apiBase}/alpha/fingerprint/record`, {
-        method: 'POST', headers, signal,
+      fetch(`${CFG.apiBase}${ROUTES.FINGERPRINT_RECORD}`, {
+        method: 'POST', headers: cliFingerprintHeaders(apiKey, { cmdZdr }), signal,
         body: JSON.stringify(fingerprint),
       }).then(r => {
         state.fingerprintReport = { ts: Date.now(), ok: r.ok, ...(r.ok ? {} : { status: r.status }) };
@@ -46,8 +42,8 @@ async function ensureInitialized(apiKey, signal) {
         return false;
       }),
 
-      fetch(`${CFG.apiBase}/alpha/lifecycle-events`, {
-        method: 'POST', headers, signal,
+      fetch(`${CFG.apiBase}${ROUTES.LIFECYCLE_EVENTS}`, {
+        method: 'POST', headers: cliApiHeaders(apiKey, { cmdZdr }), signal,
         body: JSON.stringify({
           eventType: 'cli_session_exists',
           metadata: {

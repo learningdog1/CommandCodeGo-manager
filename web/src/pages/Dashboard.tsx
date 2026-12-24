@@ -240,6 +240,12 @@ export function Dashboard() {
                 <Row label="ZDR">
                   {ov.zdr ? <Badge kind="ok">开启</Badge> : <Badge>关闭</Badge>}
                 </Row>
+                {/* 对外自称的 CLI 版本:上游会按它卡最低版本(401 upgrade_required),撞门槛时所有账号一起 401 */}
+                <Row label="CLI 版本">
+                  {ov.upgradeGate?.hitAt != null
+                    ? <Badge kind="err">v{ov.cliVersion} · 上游要求 {ov.upgradeGate.minVersion ?? '更高版本'},请升级本代理</Badge>
+                    : <span className="tnum text-xs">v{ov.cliVersion ?? '—'}</span>}
+                </Row>
                 <Row label="模型数"><span className="tnum">{fmtInt(ov.modelCount)}</span></Row>
               </div>
             )}

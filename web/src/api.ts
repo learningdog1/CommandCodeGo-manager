@@ -69,6 +69,10 @@ export interface Overview {
   last24h: { from: number; to: number; buckets: { ts: number; requests: number; tokens: number }[] };
   modelCount: number;
   drift: { lastCheckedAt: number | null; latestVersion: string | null; protocolVersion: string; changed: boolean; lastError: string | null };
+  // 对外自称的 Command Code CLI 版本;upgradeGate 是上游版本门槛(401 upgrade_required)的命中留痕:
+  // hitAt 非 null = 上游要求的最低版本高于本代理,该升级的是本代理而不是换上游密钥(issue #17)
+  cliVersion?: string;
+  upgradeGate?: { hitAt: number | null; minVersion: string | null; message: string | null };
 }
 
 export interface RequestRow {
@@ -139,7 +143,7 @@ export interface FingerprintsInfo {
   keys: FingerprintKeyRow[];
 }
 
-// ── 账号用量(/alpha/billing + /alpha/usage 的管理侧投影) ──
+// ── 账号用量(/v1/billing + /v1/usage 的管理侧投影) ──
 export interface WindowLimit {
   used: number; cap: number; exceeded: boolean; resetAt: number;
 }

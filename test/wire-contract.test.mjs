@@ -5,7 +5,9 @@
 //     (依赖链 config/fingerprint/util 均无定时器;CCP_DATA_DIR 先行设置)。
 //  B) HTTP 全链路 —— 经 mock 上游断言最终 wire(threadId/键序/请求头/状态码语义),
 //     与 helpers.mjs 的部署复刻形态一致。
-// 协议事实出处:src/protocol/envelope.mjs、src/protocol/upstream.mjs(forwardToCC)。
+// 协议事实出处:src/protocol/envelope.mjs、src/protocol/upstream.mjs(forwardToCC)、
+// src/protocol/routes.mjs,逐项对齐 command-code@1.100.3 dist/cli.mjs
+// (buildCommandAuthHeaders / buildCommandApiHeaders / 端点常量表 eo,issue #17)。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -19,6 +21,7 @@ process.on('exit', () => { try { rmSync(process.env.CCP_DATA_DIR, { recursive: t
 
 const { buildCcRequest } = await import('../src/protocol/envelope.mjs');
 const { DEVICE_PROFILE } = await import('../src/protocol/fingerprint.mjs');
+const { compareSemver, parseSemver } = await import('../src/protocol/version-gate.mjs');
 
 test('信封顶层键序 = config, memory, taste, skills, permissionMode, mode, params(threadId 由 forwardToCC 注入)', () => {
   const body = buildCcRequest({ model: 'm', messages: [{ role: 'user', content: 'hi' }] });
@@ -182,6 +185,90 @@ test('未知 role 兜底归一化为 user(避免 CC 校验拒绝)', () => {
 import { setup } from './helpers.mjs';
 
 const AUTH = { Authorization: 'Bearer user_test' };
+const CHAT = { model: 'm', messages: [{ role: 'user', content: 'hi' }] };
+
+// undici 自己补的默认头(与业务头无关,Node 版本间可能增减),比对键序时剔除。
+// 实测(Node 22)undici 保留 Headers 的插入顺序与大小写,所以键序在 wire 上确实可观测 ——
+// 真机 CLI 同样走 Node fetch,对齐它的键序才有意义。
+const UNDICI_DEFAULT = new Set(['host', 'connection', 'content-length', 'accept', 'accept-language',
+  'sec-fetch-mode', 'accept-encoding', 'content-encoding']);
+/** mock 上游看到的一条请求在 wire 上的业务头名序列 */
+const wireHeaderNames = (seen) => seen.rawHeaders
+  .filter((_, i) => i % 2 === 0)
+  .filter(n => !UNDICI_DEFAULT.has(n.toLowerCase()));
+
+test('wire:generate 打 /v1/generate(CLI 1.95.0 起由 /alpha 迁到 /v1;路由必须与版本号一起换,issue #17)', async () => {
+  const s = await setup();
+  try {
+    await s.proxy.post('/v1/chat/completions', CHAT, AUTH);
+    assert.ok(s.mock.seen.some(x => x.url === '/v1/generate'), 'generate 应打 /v1/generate');
+    assert.ok(!s.mock.seen.some(x => x.url.startsWith('/alpha/')),
+      '版本号 ≥1.96.0 却还打 /alpha/*:自称新版、走旧路,形状与版本号不自洽');
+  } finally { await s.close(); }
+});
+
+test('wire:请求头对齐 CLI 1.100.3 buildCommandAuthHeaders(键集 + 键序;含 x-cli-surface;无 x-co-flag)', async () => {
+  const s = await setup();
+  try {
+    await s.proxy.post('/v1/chat/completions', CHAT, AUTH);
+    const g = s.mock.lastGenerate();
+    const h = g.headers;
+    assert.equal(h['user-agent'], 'cli');
+    assert.equal(h['x-cli-environment'], 'production');
+    assert.equal(h['x-cli-surface'], 'cli', '1.96.0 起交互式 CLI 必带,位置在 x-cli-environment 与 x-project-slug 之间');
+    assert.ok(h['x-project-slug']);
+    assert.equal(h['x-taste-learning'], 'false');
+    assert.equal(h['authorization'], 'Bearer user_test');
+    assert.equal(h['x-co-flag'], undefined);
+    // 计费开关(用户主动开启才发)与无调用方赋值的 surface 版本:默认形态下真机也不发
+    assert.equal(h['x-cmd-moat-credits'], undefined);
+    assert.equal(h['x-cli-surface-version'], undefined);
+    assert.match(h['traceparent'], /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
+    assert.deepEqual(wireHeaderNames(g), [
+      'Content-Type', 'User-Agent', 'x-command-code-version', 'x-cli-environment', 'x-cli-surface',
+      'x-project-slug', 'x-taste-learning', 'x-session-id', 'Authorization', 'traceparent',
+    ]);
+  } finally { await s.close(); }
+});
+
+test('wire:x-command-code-version 不低于上游的客户端版本门槛(issue #17:CLI 1.96.0 起 Go 套餐强制)', async () => {
+  const s = await setup();
+  try {
+    await s.proxy.post('/v1/chat/completions', CHAT, AUTH);
+    const v = s.mock.lastGenerate().headers['x-command-code-version'];
+    assert.ok(parseSemver(v), `x-command-code-version 不是语义化版本: ${v}`);
+    assert.ok(compareSemver(v, '1.96.0') >= 0,
+      `x-command-code-version=${v} 低于上游门槛 1.96.0:上游会对每个请求回 401 upgrade_required`);
+    // 报出去的必须是本代理实际对齐的那个协议版本(drift.protocolVersion 同源),而不是随手填的数字
+    const ov = await (await s.proxy.get('/admin/api/overview')).json();
+    assert.equal(ov.drift.protocolVersion, v);
+    assert.equal(ov.cliVersion, v);
+  } finally { await s.close(); }
+});
+
+test('wire:旁路请求同走 /v1/*,身份头与真机同款(指纹走裸 transport 无 surface;lifecycle 走 API 客户端;UA 不露出 node)', async () => {
+  const s = await setup();
+  try {
+    await s.proxy.post('/v1/chat/completions', CHAT, AUTH);
+    const fp = s.mock.seen.find(x => x.url === '/v1/fingerprint/record');
+    const lc = s.mock.seen.find(x => x.url === '/v1/lifecycle-events');
+    assert.ok(fp && lc, '指纹与 lifecycle 预请求都应到达 mock 上游');
+    // recordCliFingerprint:Authorization, x-cli-environment, x-command-code-version, User-Agent —— 没有 surface / 项目 slug
+    assert.equal(fp.headers['user-agent'], 'cli', '旁路请求原先漏设 UA,露出 undici 默认的 "node"');
+    assert.equal(fp.headers['x-cli-surface'], undefined);
+    assert.equal(fp.headers['x-project-slug'], undefined);
+    assert.deepEqual(wireHeaderNames(fp),
+      ['Content-Type', 'Authorization', 'x-cli-environment', 'x-command-code-version', 'User-Agent']);
+    assert.deepEqual(Object.keys(JSON.parse(fp.raw)).sort(), ['components', 'thumbmark']);
+    // lifecycle-events 走 buildCommandApiHeaders:带 surface、同样没有项目 slug
+    assert.equal(lc.headers['x-cli-surface'], 'cli');
+    assert.equal(lc.headers['user-agent'], 'cli');
+    assert.equal(lc.headers['x-project-slug'], undefined);
+    const ev = JSON.parse(lc.raw);
+    assert.equal(ev.eventType, 'cli_session_exists');
+    assert.equal(ev.metadata.cliVersion, fp.headers['x-command-code-version'], '三处版本号同源');
+  } finally { await s.close(); }
+});
 
 test('wire:合法 UUID 的 x-session-id → threadId 注入且顶层键序重排为 CLI 形态', async () => {
   const s = await setup();
@@ -209,31 +296,16 @@ test('wire:非 UUID 的 session id → 整个 threadId 键省略(CLI 的 toWireT
   } finally { await s.close(); }
 });
 
-test('wire:请求头对齐 CLI(User-Agent=cli、x-cli-environment、x-project-slug、Bearer、无 x-co-flag)', async () => {
+test('wire:zdr 默认关;请求带 x-cmd-zdr:1 → 上游收到 x-cmd-zdr:1(位置在 Authorization 之后、traceparent 之前)', async () => {
   const s = await setup();
   try {
-    await s.proxy.post('/v1/chat/completions',
-      { model: 'm', messages: [{ role: 'user', content: 'hi' }] }, AUTH);
-    const h = s.mock.lastGenerate().headers;
-    assert.equal(h['user-agent'], 'cli');
-    assert.equal(h['x-cli-environment'], 'production');
-    assert.ok(h['x-project-slug']);
-    assert.equal(h['authorization'], 'Bearer user_test');
-    assert.equal(h['x-co-flag'], undefined);
-    assert.ok(h['traceparent']); // 00-<32hex>-<16hex>-01
-  } finally { await s.close(); }
-});
-
-test('wire:zdr 默认关;请求带 x-cmd-zdr:1 → 上游收到 x-cmd-zdr:1', async () => {
-  const s = await setup();
-  try {
-    await s.proxy.post('/v1/chat/completions',
-      { model: 'm', messages: [{ role: 'user', content: 'hi' }] }, AUTH);
+    await s.proxy.post('/v1/chat/completions', CHAT, AUTH);
     assert.equal(s.mock.lastGenerate().headers['x-cmd-zdr'], undefined);
-    await s.proxy.post('/v1/chat/completions',
-      { model: 'm', messages: [{ role: 'user', content: 'hi' }] },
-      { ...AUTH, 'x-cmd-zdr': '1' });
-    assert.equal(s.mock.lastGenerate().headers['x-cmd-zdr'], '1');
+    await s.proxy.post('/v1/chat/completions', CHAT, { ...AUTH, 'x-cmd-zdr': '1' });
+    const g = s.mock.lastGenerate();
+    assert.equal(g.headers['x-cmd-zdr'], '1');
+    assert.deepEqual(wireHeaderNames(g).slice(-3), ['Authorization', 'x-cmd-zdr', 'traceparent'],
+      'CLI 先建完整张头表再合并 traceparent,新键只能追加在末尾');
   } finally { await s.close(); }
 });
 

@@ -14,11 +14,14 @@
 //                                   运行时标记 invalid 并轮转。不落库:用量刷新/探活一旦
 //                                   成功即自动回链,上游鉴权抖动的误判也能自愈;
 //                                   真要换 key 走删除重导(没有原地改 key 的入口)。
+//                                   例外:401 upgrade_required(上游的客户端版本门槛,issue #17)——
+//                                   那是**本代理**过期,换 key 解决不了,不轮转、不标记。
 // 其余 429/200 错误是瞬态限速或请求本身的问题,**不**轮转(换 key=换设备指纹,
 // 只在确属耗尽时才值得);每把密钥独立设备指纹/会话的既有设计保证了轮转后的形态自洽。
 // 已入库的直通 user_* 与 config 兜底同样参与轮转,未入库凭据保持直通。
 import { ensureInitialized } from './init.mjs';
-import { forwardToCC } from './upstream.mjs';
+import { forwardToCC, CC_VERSION } from './upstream.mjs';
+import { parseUpgradeRequired, noteUpgradeRequired, clearUpgradeRequired, UPGRADE_REQUIRED_LOG } from './version-gate.mjs';
 import { resolveUpstreamKey } from '../auth.mjs';
 import { setUpstreamKeyStatus, findUpstreamKeyByApiKey, listUpstreamKeys } from '../store/keys.mjs';
 import { classifyExhaustion, markWindowBlocked } from './window-state.mjs';
@@ -43,11 +46,26 @@ export async function forwardWithRotation(auth, headers, ccBody, signal, promptC
     await ensureInitialized(current.apiKey, signal);
     const response = await forwardToCC(ccBody, current.apiKey, headers, signal, promptCacheKey);
 
-    // 四路分类:状态码 402/429/400 → 读错误体;200 → 窥探流内错误事件;其余原样返回。
+    // 四路分类:状态码 402/429/400 → 读错误体;200 → 窥探流内错误事件;401 → 先辨版本门槛再按失效;其余原样返回。
     // 400 也要进来:实测信用耗尽回的是 400 insufficient credits(type=invalid_request_error,
     // code=BAD_REQUEST),不认这一形态就永远不轮转(classifyExhaustion 只认信用措辞的 400)。
     let ex = null;
     if (response.status === 401) {
+      // 401 也要读错误体:它可能是 key 失效,也可能是上游的版本门槛(issue #17)。
+      let bodyText = '';
+      try { bodyText = await response.clone().text(); } catch { /* 读不到报文按 key 失效处理 */ }
+      const gate = parseUpgradeRequired(401, bodyText);
+      if (gate) {
+        // 本代理模拟的 CLI 版本低于上游门槛:每一把 key 都会吃同一个 401。轮转毫无意义,
+        // 还会把一排好账号挨个误标 invalid 一小时。原样交回,由路由层带着升级提示透给下游。
+        if (noteUpgradeRequired(gate)) {
+          log('error', UPGRADE_REQUIRED_LOG, {
+            via: 'generate', reportedVersion: CC_VERSION, minVersion: gate.minVersion,
+            upstreamKeyId: current.upstreamKeyId ?? null, upstreamMessage: gate.message,
+          });
+        }
+        return { response, auth: current };
+      }
       // key 失效/被吊销:换下一把才有意义,留在链上只会让每笔请求都白撞一次 401。
       // 1 小时后放行重探(上限频率的有界浪费);期间用量刷新/探活成功即提前回链。
       ex = { kind: 'invalid', until: Date.now() + 60 * 60_000, persist: false };
@@ -59,7 +77,12 @@ export async function forwardWithRotation(auth, headers, ccBody, signal, promptC
       const early = await peekEarlyError(response);
       if (early) ex = classifyExhaustion(200, early);
     }
-    if (!ex) return { response, auth: current };
+    if (!ex) {
+      // 上游放行了:此前的门槛命中已是陈旧信息(上游回滚了门槛,或那次的命中是误判),
+      // 清掉免得面板一直报「请升级本代理」。
+      if (response.ok) clearUpgradeRequired();
+      return { response, auth: current };
+    }
 
     // 耗尽账户的库内 id(direct 模式按密钥反查;未入库 → 无从标记/轮转)
     const keyId = current.upstreamKeyId

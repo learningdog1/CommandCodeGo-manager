@@ -3,7 +3,8 @@
 // refreshModels 供管理界面「一键刷新」:逐把启用的上游密钥试探,成功即更新动态缓存。
 import { CFG } from '../config.mjs';
 import { log } from '../log.mjs';
-import { CC_VERSION } from './upstream.mjs';
+import { cliApiHeaders } from './upstream.mjs';
+import { PROVIDER_MODELS } from './routes.mjs';
 import { listUpstreamKeys, getUpstreamKeyById } from '../store/keys.mjs';
 
 // 由 scripts/gen-models.mjs 从 command-code@1.88.5 包内
@@ -120,12 +121,8 @@ async function fetchModels(apiKey) {
   try {
     if (!apiKey || !CFG.useProviderModels) throw new Error('Provider models disabled');
 
-    const response = await fetch(`${CFG.apiBase}/provider/v1/models`, {
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'x-cli-environment': 'production',
-        'x-command-code-version': CC_VERSION,
-      },
+    const response = await fetch(`${CFG.apiBase}${PROVIDER_MODELS}`, {
+      headers: cliApiHeaders(apiKey),
       signal: AbortSignal.timeout(10000),
     });
 
@@ -162,12 +159,8 @@ async function refreshModels() {
       const full = await getUpstreamKeyById(k.id);
       if (!full) continue;
       try {
-        const response = await fetch(`${CFG.apiBase}/provider/v1/models`, {
-          headers: {
-            'Authorization': `Bearer ${full.api_key}`,
-            'x-cli-environment': 'production',
-            'x-command-code-version': CC_VERSION,
-          },
+        const response = await fetch(`${CFG.apiBase}${PROVIDER_MODELS}`, {
+          headers: cliApiHeaders(full.api_key),
           signal: AbortSignal.timeout(10000),
         });
         lastStatus = response.status;

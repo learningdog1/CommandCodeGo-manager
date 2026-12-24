@@ -1,7 +1,7 @@
 // Command Code CLI 登录凭证检测与导入(G4)。
 // 背景(调研结论,2026-09):Go 套餐没有 Provider API 权限,但 CLI(cmd login)登录后
 // 持有一把 user_* 密钥,存在 ~/.commandcode/auth.json(0600),它在代理所走的
-// /alpha/generate 端点上完全可用——这就是 Go 订阅可被反代的原理。
+// /v1/generate 端点上完全可用——这就是 Go 订阅可被反代的原理。
 // 桌面/本机部署时可直接读取该文件帮用户一键导入,免去手工找 key。
 // auth.json 的内部字段结构官方未公开,故做防御性深度遍历:任何位置出现的
 // user_[a-zA-Z0-9_-]+ 字符串都视为候选,取最长者(避免截断片段)。

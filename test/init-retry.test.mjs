@@ -12,7 +12,7 @@ const AUTH = { Authorization: 'Bearer user_init_retry_1' };
 test('指纹上报失败 → nextInitAt 推 1~5min(短重试),失败状态对管理界面可见', async () => {
   const s = await setup({
     onRequest: (req, res) => {
-      if (req.url === '/alpha/fingerprint/record') {
+      if (req.url === '/v1/fingerprint/record') {
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end('{}');
         return false; // 已接管该响应

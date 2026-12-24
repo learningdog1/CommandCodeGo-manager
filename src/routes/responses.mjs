@@ -395,6 +395,12 @@ function createResponsesSseTranslator(model, responseId, created) {
           break;
         }
 
+        case 'abort':
+          // 上游中止了这一轮流(CLI 1.100.3 收到即按 AbortError 收场,不再等 finish)。
+          // 不伪造 finish:finish() 里按「没有完成信号」报 response.failed,与截断同款。
+          log('warn', 'Upstream aborted the stream', { path: '/v1/responses' });
+          break;
+
         default: break;
       }
       return out.length ? out : null;
@@ -706,8 +712,13 @@ async function handleResponses(req, res) {
             case 'text-start': case 'text-end': case 'start': case 'start-step':
             case 'reasoning-start': case 'reasoning-end':
             case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
-            case 'tool-error':
+            case 'tool-error': case 'cache-write-tokens':
               // Silent - no user-visible content
+              break;
+            case 'abort':
+              // 上游中止了这一轮流:留痕,不伪造 finish(见流式翻译器同处说明)
+              lastCcEvent = event.type;
+              log('warn', 'Upstream aborted the stream', { path: '/v1/responses', streaming: false });
               break;
             default:
               log('warn', 'Unknown CC event type', { type: event.type });

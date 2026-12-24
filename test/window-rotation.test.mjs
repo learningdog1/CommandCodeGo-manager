@@ -37,8 +37,8 @@ const mock = await startMockUpstream({
       }));
       return false;
     }
-    if (req.url.startsWith('/alpha/billing/credits') || req.url.startsWith('/alpha/whoami')
-      || req.url.startsWith('/alpha/billing/subscriptions') || req.url.startsWith('/alpha/usage/summary')) {
+    if (req.url.startsWith('/v1/billing/credits') || req.url.startsWith('/v1/whoami')
+      || req.url.startsWith('/v1/billing/subscriptions') || req.url.startsWith('/v1/usage/summary')) {
       // 账号用量四连:按窗口是否受限回放(轮转标记后的延迟刷新会打到这里)
       const blocked = req.headers['authorization'] === `Bearer ${KEY_A}` && resetAtSec > 0;
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -51,7 +51,7 @@ const mock = await startMockUpstream({
       }));
       return false;
     }
-    return; // /alpha/generate 走默认正常应答
+    return; // /v1/generate 走默认正常应答
   },
 });
 
@@ -76,7 +76,7 @@ after(async () => {
 const chat = () => proxy.post('/v1/chat/completions',
   { model: 'm', messages: [{ role: 'user', content: 'hi' }] },
   { Authorization: `Bearer ${token}` });
-const genAuths = () => mock.seen.filter(s => s.url === '/alpha/generate').map(s => s.headers['authorization']);
+const genAuths = () => mock.seen.filter(s => s.url === '/v1/generate').map(s => s.headers['authorization']);
 const statusOf = (name) => {
   // 代理进程并发写(touch/telemetry)会短暂持锁:读侧重试兜底
   for (let i = 0; ; i++) {
@@ -154,7 +154,7 @@ test('window-rotation:瞬态 429(无 USAGE_EXCEEDED/无 window)不轮转', async
   // 独立 mock + 代理,避免污染共享状态
   const mock2 = await startMockUpstream({
     onRequest: (req, res) => {
-      if (req.url === '/alpha/generate') {
+      if (req.url === '/v1/generate') {
         res.writeHead(429, { 'Content-Type': 'application/json' });
         res.end('{"error":{"message":"slow down"}}');
         return false;

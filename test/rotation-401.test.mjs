@@ -34,10 +34,10 @@ const mock = await startMockUpstream({
   onRequest: (req, res) => {
     const auth = req.headers['authorization'];
     const isA = auth === `Bearer ${KEY_A}`;
-    // 用量四连 + 探活(/alpha/whoami):A 失效期间同样 401(鉴权真实生效);
+    // 用量四连 + 探活(/v1/whoami):A 失效期间同样 401(鉴权真实生效);
     // 注意先于 generate 分支判断 —— generate 不能被这里吞掉
-    const isQuad = req.url.startsWith('/alpha/whoami') || req.url.startsWith('/alpha/billing/')
-      || req.url.startsWith('/alpha/usage/');
+    const isQuad = req.url.startsWith('/v1/whoami') || req.url.startsWith('/v1/billing/')
+      || req.url.startsWith('/v1/usage/');
     if (isQuad) {
       if (isA && aInvalid) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -89,7 +89,7 @@ after(async () => {
 const chat = (auth = token) => proxy.post('/v1/chat/completions',
   { model: 'm', messages: [{ role: 'user', content: 'hi' }] },
   { Authorization: `Bearer ${auth}` });
-const genAuths = () => mock.seen.filter(s => s.url === '/alpha/generate').map(s => s.headers['authorization']);
+const genAuths = () => mock.seen.filter(s => s.url === '/v1/generate').map(s => s.headers['authorization']);
 const hitsA = () => genAuths().filter(a => a === `Bearer ${KEY_A}`).length;
 const rowA = async () => (await (await proxy.get('/admin/api/account-usage')).json()).rows.find(r => r.name === '账户A');
 const statusOf = (name) => {
@@ -130,7 +130,7 @@ test('invalid 标记期间:后续请求直接走 B,不再白撞 A', async () => 
   assert.equal(hitsA(), before, 'A 未再被打(选择期即被跳过)');
 });
 
-test('探活走 /alpha/whoami:死 key 如实报 401,不再「探活成功」', async () => {
+test('探活走 /v1/whoami:死 key 如实报 401,不再「探活成功」', async () => {
   const r = await proxy.post('/admin/api/upstream-keys/1/test', {});
   const body = await r.json();
   assert.equal(r.status, 200);

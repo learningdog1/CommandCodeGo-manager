@@ -1,7 +1,8 @@
 // 派生自 MAXeaglet/commandcode-proxy(MIT,基线 9bdfafc)的单文件 proxy.mjs —— 纯移动拆分,实现与原注释逐字保留。
 import crypto from 'crypto';
 import { CFG } from '../config.mjs';
-// ── 设备指纹（形态与哈希逐字对齐官方 CLI 1.53.1） ──────
+// ── 设备指纹（形态与哈希逐字对齐官方 CLI 1.53.1；1.100.3 复核未变：buildMachineFingerprint、
+//    根盐、collectorVersion=1 逐字相同，见 upstream.mjs 头注释的对齐记录） ──────
 // CPU 型号与核心数对应表（仅 Windows x64）
 const FINGERPRINT_CPUS = [
   { model: '12th Gen Intel(R) Core(TM) i7-12650H', cores: 10 },   // TEMP-REVERT

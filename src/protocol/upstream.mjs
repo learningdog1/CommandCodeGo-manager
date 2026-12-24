@@ -4,13 +4,28 @@ import crypto from 'crypto';
 import { CFG } from '../config.mjs';
 import { slugifyProjectPath, DEVICE_PROFILE } from './fingerprint.mjs';
 import { getSessionId } from './session.mjs';
+import { ROUTES } from './routes.mjs';
+import { parseUpgradeRequired, noteUpgradeRequired, upgradeRequiredMessage } from './version-gate.mjs';
 import { log, summarizeUpstreamError } from '../log.mjs';
-// 本代理**实际实现**的 wire 协议版本（对齐 command-code@1.53.1 源码）。
+// 本代理**实际实现**的 wire 协议版本（对齐 command-code@1.100.3 源码）。
 // 真机发的永远是「形状 + 版本号」自洽的组合；如果版本号跟着 npm 走而形状没变，
 // 就变成「自称最新版、却说旧方言」—— 这比版本号过期更容易被行为分析挑出来。
 // 因此这里报的是协议版本，npm 上更新了只告警、不自动改。
-const CC_PROTOCOL_VERSION = '1.53.1';
+//
+// 1.53.1 → 1.100.3 的对齐记录（逐函数 diff 自 dist/cli.mjs，issue #17）：
+//   · 路由 /alpha/* → /v1/*（1.95.0 起），见 routes.mjs；
+//   · 请求头新增 x-cli-surface: cli，见下方 cliAuthHeaders / cliApiHeaders；
+//   · 信封（buildServerConfig / toWire* / threadId 键序）、指纹（buildMachineFingerprint、
+//     盐、collectorVersion=1）、lifecycle、用量四件套逐字未变，body 一个字节都不用动；
+//   · 新增的可选头 x-cmd-moat-credits（用户主动开启的计费开关，默认关）与
+//     x-cli-surface-version（无调用方赋值）在默认形态下真机也不发，这里同样不发。
+// 版本号不再只是「漂移告警」的事：上游自 CLI 1.96.0 起对 Go 套餐强制最低客户端版本，
+// 低于门槛的请求一律 401 upgrade_required —— 版本号过期等于整个代理不可用（version-gate.mjs）。
+const CC_PROTOCOL_VERSION = '1.100.3';
 let CC_VERSION = CC_PROTOCOL_VERSION;
+// CLI 的 x-cli-surface：交互式 CLI 固定 "cli"（另有 acp / rpc 两个入口，本代理不冒充）
+const CC_CLI_SURFACE = 'cli';
+const CC_USER_AGENT = 'cli';
 const CC_VERSION_REFRESH_MS = 24 * 60 * 60 * 1000; // 24h — 检查一次是否发生漂移
 
 // ── 协议漂移检测（只告警，不改版本号） ─────────────
@@ -93,9 +108,16 @@ function anthropicInputTokens(usage, noCacheOverride) {
 // 真机抓包佐证：正常结束的 finish 事件总是同时显式携带两者
 // （如 {"finishReason":"stop","rawFinishReason":"stop"} 或 tool-calls / tool_calls），
 // 因此「两个字段都为空」在上游 wire 上不是合法的正常结束，按不完整处理是安全的。
+// 拒答族（refusal / content_filter / content-filter）：两个字段任一命中即为 refusal
+// （CLI 1.100.3 consumedStopReason 先判它，再看其余映射）。不折的后果是 content_filter
+// 掉进各路由的 default 分支 —— Anthropic 侧会被报成 end_turn，把拒答谎报成正常完成。
+function isRefusalFinishReason(reason) {
+  return /^(?:refusal|content[_-]filter)$/.test(String(reason ?? '').trim().toLowerCase());
+}
 function eventFinishReason(event, ctx) {
   const raw = event?.rawFinishReason;
   const fin = event?.finishReason;
+  if (isRefusalFinishReason(raw) || isRefusalFinishReason(fin)) return 'refusal';
   const rawEmpty = raw === undefined || raw === null || String(raw).trim() === '';
   if (rawEmpty && fin === 'other') return '';
   const v = rawEmpty ? fin : raw;
@@ -117,6 +139,7 @@ function eventFinishReason(event, ctx) {
 //   tool_use | tool-calls | tool_calls                    → tool_calls
 //   length | max_tokens | max_output_tokens
 //          | model_context_window_exceeded                → length
+//   refusal | content_filter | content-filter             → refusal（CLI 1.100.3 consumedStopReason 单列）
 //   /^(network|connection|upstream)[-_\s]?error$/i        → upstream_error
 //   pause_turn                                            → pause_turn（原样保留）
 // 关键点：'length' 家族**不止 'length' 一个值**。max_output_tokens 与
@@ -131,6 +154,7 @@ function mapFinishReason(reason) {
   if (r === 'tool-calls' || r === 'tool_calls' || r === 'tool_use') return 'tool_calls';
   if (r === 'length' || r === 'max_tokens'
       || r === 'max_output_tokens' || r === 'model_context_window_exceeded') return 'length';
+  if (isRefusalFinishReason(r)) return 'refusal';
   if (/^(?:network|connection|upstream)[-_\s]?error$/.test(r)) return 'upstream_error';
   return r;
 }
@@ -199,6 +223,15 @@ function mapCcError(ccStatus, ccBody) {
     } catch {
       message = ccBody.slice(0, 200) || message;
     }
+  }
+
+  // 上游版本门槛（issue #17）：401 upgrade_required 说的是**本代理**过期，不是这把 key 失效。
+  // 状态码与类型沿用 401 authentication_error（下游 SDK 不会当成瞬态错误盲目重试），
+  // 但 message 必须点明该升级的是本代理 —— 上游原文里的 "run `cmd update`" 对代理用户是误导。
+  const gate = parseUpgradeRequired(ccStatus, ccBody);
+  if (gate) {
+    noteUpgradeRequired(gate);
+    message = `${gate.message}${upgradeRequiredMessage(gate.minVersion)}`;
   }
 
   // CC 429 响应可能带 retry-after
@@ -273,10 +306,58 @@ function mapCcEventError(event) {
   return { status: mapped.status, code, reportedStatus,
     body: { error: { message, type: mapped.type, ...(code ? { code } : {}) } } };
 }
+// ── CLI 身份头（两套，对应 CLI 的两个构建函数） ─────────────
+// generate 走 buildCommandAuthHeaders（带项目 slug / 会话 / taste / traceparent）；
+// 其余端点（whoami / 计费 / 用量 / lifecycle / Provider 模型表）走 buildCommandApiHeaders。
+// 两套的键集与键序都照 CLI 抄：请求头序在 wire 上可观测。原先各调用方手拼、彼此不一致
+// （探活漏发版本号；旁路请求漏发 User-Agent，露出 undici 默认的 "node"）—— 自称 CLI 却带
+// node UA，正是「形状与版本号不自洽」的典型。集中到这里，身份形状只在一处维护。
+// x-cmd-zdr 放在 Authorization 之后、traceparent 之前：CLI 是先建好整张头表再合并 traceparent，
+// 新键只能追加在末尾。
+function cliAuthHeaders(apiKey, { sessionId, projectSlug, traceparent, cmdZdr } = {}) {
+  return {
+    'Content-Type': 'application/json',
+    'User-Agent': CC_USER_AGENT,
+    'x-command-code-version': CC_VERSION,
+    'x-cli-environment': 'production',
+    'x-cli-surface': CC_CLI_SURFACE,
+    'x-project-slug': projectSlug,
+    'x-taste-learning': 'false',
+    'x-session-id': sessionId,
+    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+    ...(cmdZdr ? { 'x-cmd-zdr': '1' } : {}),
+    ...(traceparent ? { traceparent } : {}),
+  };
+}
+
+function cliApiHeaders(apiKey, { cmdZdr } = {}) {
+  return {
+    'Content-Type': 'application/json',
+    'x-cli-environment': 'production',
+    'x-cli-surface': CC_CLI_SURFACE,
+    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+    'User-Agent': CC_USER_AGENT,
+    'x-command-code-version': CC_VERSION,
+    ...(cmdZdr ? { 'x-cmd-zdr': '1' } : {}),
+  };
+}
+
+// recordCliFingerprint 走的是裸 transport（不过 buildCommandApiHeaders）：没有 x-cli-surface。
+function cliFingerprintHeaders(apiKey, { cmdZdr } = {}) {
+  return {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${apiKey}`,
+    'x-cli-environment': 'production',
+    'x-command-code-version': CC_VERSION,
+    'User-Agent': CC_USER_AGENT,
+    ...(cmdZdr ? { 'x-cmd-zdr': '1' } : {}),
+  };
+}
+
 // ── 流式转发 ────────────────────────────────────────
 
 async function forwardToCC(body, apiKey, incomingHeaders = {}, signal, promptCacheKey) {
-  const url = `${CFG.apiBase}/alpha/generate`;
+  const url = `${CFG.apiBase}${ROUTES.GENERATE}`;
   const traceparent = generateTraceparent();
   const sessionId = getSessionId(incomingHeaders, apiKey, promptCacheKey);
   // CLI 的 toWireThreadId：只有合法 UUID 才放进信封，否则整个键省略。
@@ -290,21 +371,12 @@ async function forwardToCC(body, apiKey, incomingHeaders = {}, signal, promptCac
   }
 
   // 与 CLI 的 buildCommandAuthHeaders 对齐：没有 x-co-flag；User-Agent 固定 "cli"
-  const headers = {
-    'Content-Type': 'application/json',
-    'User-Agent': 'cli',
-    'x-command-code-version': CC_VERSION,
-    'x-cli-environment': 'production',
-    'x-project-slug': slugifyProjectPath(DEVICE_PROFILE.projectDir),
-    'x-taste-learning': 'false',
-    'x-session-id': sessionId,
-    'Authorization': `Bearer ${apiKey}`,
-    'traceparent': traceparent,
-  };
-
-  if (CFG.zdr || incomingHeaders['x-cmd-zdr'] === '1') {
-    headers['x-cmd-zdr'] = '1';
-  }
+  const headers = cliAuthHeaders(apiKey, {
+    sessionId,
+    projectSlug: slugifyProjectPath(DEVICE_PROFILE.projectDir),
+    traceparent,
+    cmdZdr: !!(CFG.zdr || incomingHeaders['x-cmd-zdr'] === '1'),
+  });
 
   const response = await fetch(url, {
     method: 'POST',
@@ -326,9 +398,10 @@ function toOpenAIFinishReason(finishReason) {
 
 export {
   CC_PROTOCOL_VERSION, CC_VERSION, CC_VERSION_REFRESH_MS, checkProtocolDrift,
+  CC_CLI_SURFACE, cliAuthHeaders, cliApiHeaders, cliFingerprintHeaders,
   timeoutStats, TIMEOUT_REDUCE_CONTEXT_THRESHOLD,
   generateTraceparent,
-  normalizeUsage, anthropicInputTokens, eventFinishReason, mapFinishReason, toOpenAIFinishReason,
+  normalizeUsage, anthropicInputTokens, eventFinishReason, mapFinishReason, toOpenAIFinishReason, isRefusalFinishReason,
   incompleteUpstreamDetail, incompleteUpstreamError,
   CC_STATUS_MAP, mapCcError, mapCcEventError, upstreamErrorType,
   forwardToCC,

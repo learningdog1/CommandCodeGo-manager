@@ -67,7 +67,8 @@ export async function startMockUpstream(opts = {}) {
     req.on('data', c => chunks.push(c));
     req.on('end', async () => {
       const raw = Buffer.concat(chunks).toString('utf8');
-      seen.push({ url: req.url, method: req.method, headers: req.headers, raw });
+      // rawHeaders 保留 wire 上的头序与大小写(headers 已小写化,够用但不反映顺序)
+      seen.push({ url: req.url, method: req.method, headers: req.headers, rawHeaders: req.rawHeaders, raw });
       // onRequest 返回 false = 调用方完全接管该响应(挂起、断连等场景),跳过默认应答
       if (opts.onRequest) {
         const handled = await opts.onRequest(req, res, seen[seen.length - 1]);
@@ -93,12 +94,12 @@ export async function startMockUpstream(opts = {}) {
   });
   await new Promise(r => server.listen(port, '127.0.0.1', r));
   return { port, seen, close: () => closeServer(server),
-    // 最后一次 /alpha/generate 的请求体（wire 层断言的主要入口）
+    // 最后一次 /v1/generate 的请求体（wire 层断言的主要入口）
     lastGenerate: () => {
-      const g = seen.filter(s => s.url === '/alpha/generate').pop();
-      return g ? { raw: g.raw, body: JSON.parse(g.raw), headers: g.headers } : null;
+      const g = seen.filter(s => s.url === '/v1/generate').pop();
+      return g ? { raw: g.raw, body: JSON.parse(g.raw), headers: g.headers, rawHeaders: g.rawHeaders } : null;
     },
-    generateCount: () => seen.filter(s => s.url === '/alpha/generate').length };
+    generateCount: () => seen.filter(s => s.url === '/v1/generate').length };
 }
 
 /** 在临时 cwd 中启动代理（复刻真实部署：server.mjs + src/ 与数据目录）。 */

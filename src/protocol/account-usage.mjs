@@ -1,6 +1,6 @@
 // 账号用量面板数据源:对齐 command-code CLI 的 fetchUsageData 四连请求
-// (dist 反查 @1.56.0):/alpha/whoami → /alpha/billing/credits + /alpha/billing/subscriptions
-// → /alpha/usage/summary?since=订阅当期开始。产出三个维度的数据:
+// (dist 反查 @1.56.0,1.100.3 复核未变):/v1/whoami → /v1/billing/credits + /v1/billing/subscriptions
+// → /v1/usage/summary?since=订阅当期开始。产出三个维度的数据:
 //   · 模板条(5 小时滚动 / 周):credits 响应的 windowLimits,used/cap 均为「条」数;
 //   · 模板条(月度):credits 只给剩余 monthlyCredits,需按套餐总额表换算已用;
 //   · 信用余额与期账累计:credits 三池余额 + usage/summary 的当期统计。
@@ -8,8 +8,9 @@
 // 单端点失败不拦整账号(与 CLI 的 errors 数组同款,部分数据照常展示)。
 import { CFG } from '../config.mjs';
 import { log } from '../log.mjs';
-import { CC_VERSION } from './upstream.mjs';
-import { slugifyProjectPath, DEVICE_PROFILE } from './fingerprint.mjs';
+import { cliApiHeaders } from './upstream.mjs';
+import { ROUTES } from './routes.mjs';
+import { parseUpgradeRequired, noteUpgradeRequired, UPGRADE_REQUIRED_LOG } from './version-gate.mjs';
 import { listUpstreamKeys, getUpstreamKeyById, renameUpstreamKey, getPinnedUpstreamKeyId, setPinnedUpstreamKeyId } from '../store/keys.mjs';
 import { syncFromWindowLimits, syncFromCredits, getWindowState, clearWindowBlock } from './window-state.mjs';
 
@@ -37,26 +38,34 @@ const PLAN_DISPLAY = {
 
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 
-// 与 generate 转发同一套 CLI 身份头(User-Agent/x-cli-environment/版本/项目 slug),
-// 避免管理面板的计费查询在指纹维度上脱离「这是同一个 CLI」的自洽性。
-async function usageGet(path, params, apiKey) {
+// 身份头走 CLI 的 buildCommandApiHeaders(cliApiHeaders):真机的用量四连就是这个客户端发的 ——
+// 带 x-cli-surface、不带 x-project-slug(项目 slug 只出现在 generate 的鉴权头上)。
+// 原先照 generate 的头拼:多带了项目 slug、又缺 x-cli-surface,与真机这两条话路都不像。
+async function usageGet(route, params, apiKey) {
   const qs = params
     ? '?' + new URLSearchParams(Object.entries(params).filter(([, v]) => v != null)).toString()
     : '';
-  const res = await fetch(`${CFG.apiBase}${path}${qs}`, {
-    headers: {
-      'Authorization': `Bearer ${apiKey}`,
-      'User-Agent': 'cli',
-      'x-cli-environment': 'production',
-      'x-command-code-version': CC_VERSION,
-      'x-project-slug': slugifyProjectPath(DEVICE_PROFILE.projectDir),
-    },
+  const res = await fetch(`${CFG.apiBase}${route}${qs}`, {
+    headers: cliApiHeaders(apiKey, { cmdZdr: !!CFG.zdr }),
     // /alpha 计费四件套走的是上游业务后端而非边缘缓存,上游繁忙时实测 TTFB 15s+
     // (2026-09-30 抓包:whoami 15.4s / subscriptions 15.2s,均正常返回 200)。
     // 10s 会把「慢但成功」误杀成全端点超时(管理页「部分失败」黄条),放宽到 30s。
     signal: AbortSignal.timeout(30_000),
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  // 401 单独说明:撞的是上游版本门槛时,面板上每一行都会是 401 —— 只写 "HTTP 401"
+  // 会让运维以为所有账号一起失效了(issue #17 的现场),必须点明是代理该升级。
+  if (!res.ok) {
+    if (res.status === 401) {
+      const gate = parseUpgradeRequired(401, await res.text().catch(() => ''));
+      if (gate) {
+        if (noteUpgradeRequired(gate)) {
+          log('error', UPGRADE_REQUIRED_LOG, { route, minVersion: gate.minVersion, upstreamMessage: gate.message });
+        }
+        throw new Error(`HTTP 401 (upgrade_required: upstream requires CLI ${gate.minVersion ?? '≥ newer'}; update this proxy)`);
+      }
+    }
+    throw new Error(`HTTP ${res.status}`);
+  }
   return res.json();
 }
 
@@ -66,19 +75,19 @@ async function fetchAccountUsage(apiKey) {
 
   // 先 whoami 拿 orgId —— 团队账号后续三个接口都要带;个人账号为 null
   let whoami = null;
-  try { whoami = await usageGet('/alpha/whoami', { limits: '1' }, apiKey); }
+  try { whoami = await usageGet(ROUTES.WHOAMI, { limits: '1' }, apiKey); }
   catch (e) { errors.push(`whoami: ${e.message}`); }
   const orgId = whoami?.org?.id ?? null;
 
   const [creditsBody, subsBody] = await Promise.all([
-    usageGet('/alpha/billing/credits', { orgId }, apiKey).catch(e => { errors.push(`credits: ${e.message}`); return null; }),
-    usageGet('/alpha/billing/subscriptions', { orgId }, apiKey).catch(e => { errors.push(`subscriptions: ${e.message}`); return null; }),
+    usageGet(ROUTES.BILLING_CREDITS, { orgId }, apiKey).catch(e => { errors.push(`credits: ${e.message}`); return null; }),
+    usageGet(ROUTES.BILLING_SUBSCRIPTIONS, { orgId }, apiKey).catch(e => { errors.push(`subscriptions: ${e.message}`); return null; }),
   ]);
 
   // 期账累计:since = 订阅当期开始(订阅接口失败时缺 since,上游回落自身默认口径)
   const since = subsBody?.data?.currentPeriodStart ?? null;
   let summary = null;
-  try { summary = await usageGet('/alpha/usage/summary', { orgId, since }, apiKey); }
+  try { summary = await usageGet(ROUTES.USAGE_SUMMARY, { orgId, since }, apiKey); }
   catch (e) { errors.push(`summary: ${e.message}`); }
 
   const sub = subsBody?.data ?? null;

@@ -195,7 +195,7 @@ test('admin:PORT env 固定时改端口不落盘,返回 ignored 明确告知', a
   } finally { await s.close(); }
 });
 
-test('admin:上游 key 探活打上游 /alpha/whoami(真鉴权;models 端点不校验 key,issue #14)', async () => {
+test('admin:上游 key 探活打上游 /v1/whoami(真鉴权;models 端点不校验 key,issue #14)', async () => {
   const s = await setup();
   try {
     const created = await (await s.proxy.post('/admin/api/upstream-keys',
@@ -204,7 +204,7 @@ test('admin:上游 key 探活打上游 /alpha/whoami(真鉴权;models 端点不�
     assert.equal(r.status, 200);
     const json = await r.json();
     assert.equal(json.ok, true);
-    const seen = s.mock.seen.find(x => x.url.startsWith('/alpha/whoami'));
+    const seen = s.mock.seen.find(x => x.url.startsWith('/v1/whoami'));
     assert.ok(seen, '探活请求到达 mock 上游');
     assert.equal(seen.headers['authorization'], 'Bearer user_probe_0001');
     assert.ok(!s.mock.seen.some(x => x.url === '/provider/v1/models'), '不再打不校验鉴权的 models 端点');
@@ -238,7 +238,7 @@ test('admin:cc-cli —— 检测 CLI 登录凭证并一键导入(掩码/查重/�
   const s = await setup({
     env: { CCP_CLI_AUTH_FILE: fakeAuth },
     onRequest: (req, res) => {
-      if (req.url.startsWith('/alpha/whoami')) {
+      if (req.url.startsWith('/v1/whoami')) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ success: true, user: { id: 'u9', name: 'Cli User', email: 'cli@example.com', userName: 'cli_demo_user' }, org: null }));
         return false;
@@ -292,7 +292,7 @@ test('admin:日志状态分组过滤(2xx/4xx/5xx)+ 分页 offset', async () => {
   let genCount = 0;
   const s = await setup({
     onRequest: (req, res) => {
-      if (req.url === '/alpha/generate') {
+      if (req.url === '/v1/generate') {
         const n = ++genCount;
         res.writeHead(n <= 2 ? 200 : 500, { 'Content-Type': 'text/event-stream' });
         res.end('{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":1,"outputTokens":1}}\n');
@@ -330,7 +330,7 @@ test('admin:upstream-keys/batch —— 批量粘贴导入(提取/去重/查重/�
   };
   const s = await setup({
     onRequest: (req, res) => {
-      if (req.url.startsWith('/alpha/whoami')) {
+      if (req.url.startsWith('/v1/whoami')) {
         const un = NAMES[req.headers['authorization'].replace('Bearer ', '')] ?? 'fallback_user';
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ success: true, user: { id: 'u', name: 'N', email: 'e@example.com', userName: un }, org: null }));
